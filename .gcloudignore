@@ -10,3 +10,8 @@ __pycache__
 .DS_Store
 dist
 build
+.env
+.env.*
+reports
+uploads
+.pytest_cache

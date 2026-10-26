@@ -19,6 +19,9 @@ dependencies = [
     "uvicorn>=0.32.0",
 ]
 
+[project.optional-dependencies]
+mcp = ["mcp==1.30.0"]
+
 [project.scripts]
 personal-finance = "personal_finance.cli:main"
 personal-finance-web = "personal_finance.web.app:run"

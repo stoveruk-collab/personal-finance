@@ -9,7 +9,7 @@ COPY pyproject.toml setup.py ./
 COPY src ./src
 COPY config ./config
 
-RUN pip install --no-cache-dir -e .
+RUN pip install --no-cache-dir -e '.[mcp]'
 
 ENV HOST=0.0.0.0
 ENV PORT=8080

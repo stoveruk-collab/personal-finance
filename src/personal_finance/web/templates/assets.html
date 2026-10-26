@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% macro fields(item, suffix) %}
+<div class="stack-tight"><label for="name_{{ suffix }}">Asset name</label><input id="name_{{ suffix }}" name="name" value="{{ item.name }}" maxlength="120" required></div>
+<div class="stack-tight"><label for="type_{{ suffix }}">Asset type</label><select id="type_{{ suffix }}" name="asset_type" required>{% for kind in asset_types %}<option {% if item.asset_type == kind %}selected{% endif %}>{{ kind }}</option>{% endfor %}</select></div>
+<div class="stack-tight"><label for="value_{{ suffix }}">Spot value (GBP)</label><input id="value_{{ suffix }}" name="value" type="number" min="0" max="99999999999999.99" step="0.01" value="{{ item.value }}" required></div>
+{% endmacro %}
+{% block content %}
+<section class="hero report-hero"><h2>Assets</h2><p>Record the latest spot value of each asset in GBP. New and changed values are dated automatically using the London calendar date.</p></section>
+{% if error %}<section class="panel" role="alert"><p>{{ error }}</p></section>{% endif %}
+<section class="panel">
+<div class="panel-head"><h3>Add Asset</h3><a class="button secondary" href="/reports/net-worth">View Net Worth</a></div>
+<form action="/assets" method="post" class="stack">
+{{ fields(form if form and editing_id is none else {'name': '', 'asset_type': 'Cash', 'value': ''}, 'new') }}
+<div><button class="button" type="submit">Add Asset</button></div>
+</form></section>
+<section class="panel"><h3>Your Assets</h3><p class="muted">Changing a value refreshes its “as of” date. Renaming or changing the type keeps the valuation date.</p>
+{% for asset in assets %}
+<details class="category-block" {% if editing_id == asset.id %}open{% endif %}>
+<summary><span>{{ asset.name }} · {{ asset.asset_type }}</span><span>{{ format_gbp(asset.value) }} · As of {{ asset.as_of.strftime('%d %b %Y') }}</span></summary>
+<form action="/assets/{{ asset.id }}" method="post" class="stack">
+{{ fields(form if editing_id == asset.id else asset, asset.id) }}
+<div><button class="button" type="submit">Save Asset</button></div>
+</form></details>
+{% else %}<p class="muted">No assets yet. Add your first asset above to start estimating your net worth.</p>{% endfor %}
+</section>
+{% endblock %}

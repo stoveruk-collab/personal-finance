@@ -18,6 +18,8 @@ PROTECTED_GET_ROUTES = [
     "/categories",
     "/mappings",
     "/budgets",
+    "/assets",
+    "/reports/net-worth",
     "/years/close",
 ]
 
@@ -28,6 +30,8 @@ PROTECTED_POST_ROUTES = [
     ("/mappings", {"pattern": "test", "match_type": "contains", "category_id": "1", "priority": "1000"}),
     ("/mappings/1", {"pattern": "test", "match_type": "contains", "category_id": "1", "priority": "1000"}),
     ("/categories/1", {"name": "Test Category"}),
+    ("/assets", {"name": "Cash", "asset_type": "Cash", "value": "10"}),
+    ("/assets/1", {"name": "Cash", "asset_type": "Cash", "value": "10"}),
     ("/budgets", {"period": "year"}),
     ("/years/close", {"year": "2026"}),
 ]

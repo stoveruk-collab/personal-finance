@@ -7,6 +7,7 @@ import logging
 import os
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -24,18 +25,42 @@ from sqlalchemy.orm import Session, joinedload
 from starlette.middleware.sessions import SessionMiddleware
 
 from .db import Base, SessionLocal, engine, get_db
-from .models import Account, BudgetSetting, Category, HistoricalReport, ImportBatch, ImportPreview, MappingRule, Transaction, User
+from .models import ASSET_TYPES, Asset, Account, BudgetSetting, Category, HistoricalReport, ImportBatch, ImportPreview, MappingRule, Transaction, User
 from .parsing import build_fingerprint, dedupe_sort_key, existing_occurrence_counts, parse_uploaded_file, transaction_to_dict
 from .reports import annual_report_data, available_years, budget_settings, close_year, format_gbp, month_name, month_options, monthly_report_data
 from .seed import seed_defaults
+from .services.assets import asset_today, validate_asset, net_worth_data
 from .services.categorizer import CategoryGuess, guess_categories
 from .settings import load_web_settings
 
 
 settings = load_web_settings()
 logger = logging.getLogger(__name__)
-app = FastAPI(title=settings.app_name)
-app.add_middleware(SessionMiddleware, secret_key=settings.secret_key)
+mcp_server = None
+mcp_http_app = None
+if os.environ.get("MCP_ENABLED", "0") == "1":
+    from .mcp_server import build_mcp
+    from .mcp_oauth import GoogleOAuthBridge, MCPSettings, build_http_app, connection_router
+
+    mcp_config = MCPSettings.from_env(settings)
+    mcp_provider = GoogleOAuthBridge(mcp_config, SessionLocal)
+    mcp_server = build_mcp(mcp_config, SessionLocal, mcp_provider)
+    mcp_http_app = build_http_app(mcp_server, mcp_config)
+
+
+@asynccontextmanager
+async def lifespan(application):
+    on_startup()
+    if mcp_server is not None:
+        async with mcp_server.session_manager.run():
+            yield
+    else:
+        yield
+
+
+app = FastAPI(title=settings.app_name, lifespan=lifespan)
+app.add_middleware(SessionMiddleware, secret_key=settings.secret_key,
+                   https_only=bool(settings.public_base_url.startswith("https://")))
 
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
 app.mount("/static", StaticFiles(directory=str(Path(__file__).resolve().parent / "static")), name="static")
@@ -57,7 +82,6 @@ def build_google_redirect_uri(request: Request) -> str:
     return str(request.url_for("auth_google"))
 
 
-@app.on_event("startup")
 def on_startup() -> None:
     Base.metadata.create_all(bind=engine)
     with SessionLocal() as db:
@@ -289,7 +313,7 @@ async def auth_google(request: Request, db: Session = Depends(get_db)):
     token = await oauth.google.authorize_access_token(request)
     user_info = token["userinfo"]
     email = user_info["email"].strip().lower()
-    if email not in settings.allowed_google_emails:
+    if not user_info.get("email_verified") or email not in settings.allowed_google_emails:
         request.session.clear()
         return HTMLResponse(
             "Access denied. This app only allows Google sign-in for approved users.",
@@ -306,7 +330,10 @@ async def auth_google(request: Request, db: Session = Depends(get_db)):
         user.name = user_info.get("name", email)
         db.commit()
     request.session["user_id"] = user.id
-    return RedirectResponse("/", status_code=303)
+    return_to = request.session.pop("mcp_return_to", "/")
+    if not return_to.startswith("/mcp/connect?request_id="):
+        return_to = "/"
+    return RedirectResponse(return_to, status_code=303)
 
 
 @app.get("/logout")
@@ -837,6 +864,74 @@ def year_close_submit(request: Request, year: int = Form(...), db: Session = Dep
 
     close_year(db, year, render_html)
     return RedirectResponse("/", status_code=303)
+
+
+
+def render_assets(request, db, user, *, error=None, form=None, editing_id=None):
+    return templates.TemplateResponse(
+        request=request, name="assets.html",
+        context={"user": user, "assets": db.scalars(select(Asset).order_by(Asset.name, Asset.id)).all(),
+                 "asset_types": ASSET_TYPES, "error": error, "form": form, "editing_id": editing_id,
+                 "format_gbp": format_gbp},
+        status_code=422 if error else 200,
+    )
+
+
+@app.get("/assets", response_class=HTMLResponse)
+def assets_page(request: Request, db: Session = Depends(get_db), user: User = Depends(require_user)):
+    return render_assets(request, db, user)
+
+
+@app.post("/assets", response_class=HTMLResponse)
+def create_asset(request: Request, name: str = Form(""), asset_type: str = Form(""), value: str = Form(""),
+                 db: Session = Depends(get_db), user: User = Depends(require_user)):
+    try:
+        name, asset_type, amount = validate_asset(name, asset_type, value)
+    except ValueError as exc:
+        return render_assets(request, db, user, error=str(exc), form={"name": name, "asset_type": asset_type, "value": value})
+    db.add(Asset(name=name, asset_type=asset_type, value=amount, as_of=asset_today()))
+    db.commit()
+    return RedirectResponse("/assets", status_code=303)
+
+
+@app.post("/assets/{asset_id}", response_class=HTMLResponse)
+def update_asset(asset_id: int, request: Request, name: str = Form(""), asset_type: str = Form(""), value: str = Form(""),
+                 db: Session = Depends(get_db), user: User = Depends(require_user)):
+    asset = db.get(Asset, asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Asset not found.")
+    try:
+        name, asset_type, amount = validate_asset(name, asset_type, value)
+    except ValueError as exc:
+        return render_assets(request, db, user, error=str(exc), editing_id=asset_id,
+                             form={"name": name, "asset_type": asset_type, "value": value})
+    if asset.value != amount:
+        asset.as_of = asset_today()
+    asset.name, asset.asset_type, asset.value = name, asset_type, amount
+    db.commit()
+    return RedirectResponse("/assets", status_code=303)
+
+
+@app.get("/reports/net-worth", response_class=HTMLResponse)
+def net_worth_report(request: Request, db: Session = Depends(get_db), user: User = Depends(require_user)):
+    return templates.TemplateResponse(
+        request=request, name="net_worth.html",
+        context={"user": user, **net_worth_data(db), "format_gbp": format_gbp},
+    )
+
+
+
+# Mount last so the existing website routes keep their normal authentication.
+if mcp_http_app is not None:
+    app.include_router(connection_router(mcp_provider, get_current_user, SessionLocal, templates))
+
+    @app.get("/.well-known/oauth-protected-resource/mcp")
+    @app.get("/.well-known/oauth-protected-resource")
+    def mcp_resource_metadata():
+        return {"resource": mcp_config.public_url, "authorization_servers": [mcp_config.issuer],
+                "scopes_supported": ["finance:read", "finance:write"]}
+
+    app.mount("/", mcp_http_app)
 
 
 def run() -> None:

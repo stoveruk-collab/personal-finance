@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="hero report-hero"><h2>Approximate Net Worth</h2><p>Latest recorded asset values in GBP, assuming no liabilities. Temporary credit card balances are excluded.</p></section>
+<section class="panel">
+<div class="panel-head"><div><h3>Total Assets / Estimated Net Worth</h3><div class="value">{{ format_gbp(total) }}</div></div><a class="button" href="/assets">Manage Assets</a></div>
+{% if assets %}
+<p class="muted">Valuations as of {{ oldest.strftime('%d %b %Y') }}{% if oldest != latest %} to {{ latest.strftime('%d %b %Y') }}{% endif %}. Each asset uses its own date below; values are not updated automatically.</p>
+<div class="stats-grid">{% for group in groups %}<article class="stat-card solid"><span class="label">{{ group.name }}</span><span class="value">{{ format_gbp(group.total) }}</span></article>{% endfor %}</div>
+{% else %}<p class="muted">No assets recorded yet. Add assets to build your net worth estimate.</p>{% endif %}
+</section>
+{% for group in groups if group.assets %}
+<section class="panel"><h3>{{ group.name }}</h3><div class="table-scroll"><table class="table">
+<thead><tr><th>Asset</th><th>As of</th><th class="amount">Value (GBP)</th></tr></thead>
+<tbody>{% for asset in group.assets %}<tr><td>{{ asset.name }}</td><td>{{ asset.as_of.strftime('%d %b %Y') }}</td><td class="amount">{{ format_gbp(asset.value) }}</td></tr>{% endfor %}
+<tr class="total-row"><td>{{ group.name }} Total</td><td></td><td class="amount">{{ format_gbp(group.total) }}</td></tr></tbody>
+</table></div></section>
+{% endfor %}
+{% endblock %}

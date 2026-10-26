@@ -19,6 +19,7 @@ The project is designed for people who want:
 - Let you override category suggestions before commit
 - Show a combined ledger or account-specific ledger
 - Generate monthly P&L views with expandable category detail
+- Track assets and dated spot values in GBP, with an approximate net worth report
 - Generate annual actual-vs-budget summaries
 - Archive closed years while preserving aggregates and historical reports
 
@@ -60,6 +61,15 @@ Main components:
 - Annual reports compare actuals against the current monthly budget.
 - Budgets are intentionally simple: one retroactive monthly budget per category.
 
+### Assets and Net Worth
+
+- `/assets` adds and edits assets: Cash, Pension Fund, Investments, or Other.
+- Values use GBP and support non-negative amounts to two decimal places.
+- Creating an asset or changing its value stamps the London calendar date; name/type-only edits preserve it.
+- `/reports/net-worth` totals the latest values by type and shows each asset’s “as of” date and the valuation date range.
+- This is a current snapshot, assuming no liabilities and excluding temporary credit card balances; it does not retain valuation history or derive balances from the ledger.
+- The new `assets` table is created automatically on application startup for existing SQLite and PostgreSQL databases.
+
 ### Ledger Browsing
 
 - `/ledger` shows combined chronological detail
@@ -70,6 +80,18 @@ Main components:
 ## Authentication
 
 The app uses Google OAuth for sign-in and supports a single allowed email address configured through environment variables.
+
+## ChatGPT MCP Integration
+
+An optional authenticated `/mcp` endpoint lets ChatGPT read the ledger and report
+summaries, query assets and net worth, change transaction categories, and
+create/update monthly budgets and assets.
+It runs in the same Cloud Run service and uses the existing Google login, with
+finance-specific OAuth tokens stored as hashes in Cloud SQL. It is disabled by default.
+
+See [the MCP setup and deployment guide](docs/chatgpt-mcp.md) for GCP Secret Manager
+configuration, ChatGPT account linking, the supported tools, and local tests.
+MCP requires Python 3.10+ and `pip install -e '.[mcp]'`; the container already uses Python 3.11.
 
 ## Local Development
 

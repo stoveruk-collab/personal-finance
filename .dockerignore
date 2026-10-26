@@ -6,4 +6,6 @@ __pycache__
 .data
 uploads
 *.pyc
-
+.env
+.env.*
+reports
