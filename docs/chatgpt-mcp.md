@@ -1,4 +1,4 @@
-# ChatGPT connection using Google OAuth and Cloud Run
+# ChatGPT & Gemini MCP connection using Google OAuth and Cloud Run
 
 ## Current deployment
 
@@ -229,7 +229,29 @@ If ChatGPT shows a redirect/callback error, compare its displayed callback to
 `https://chatgpt.com/connector_platform_oauth_redirect`. The service advertises
 RFC 9207 issuer identification for that stable callback. If your account shows a
 different URI, configure the exact URI as `MCP_REDIRECT_URI` and redeploy; wildcard
-callbacks are not accepted.
+callbacks are not accepted for arbitrary domains.
+
+### Add the connection in the Gemini Web App (`gemini.google.com`)
+
+The MCP server supports both ChatGPT and the Google Gemini web app simultaneously:
+- Tool results are returned as JSON in `TextContent` as well as `structuredContent`.
+- Official Google Connected Apps OAuth redirect endpoints (`https://oauth-redirect.googleusercontent.com/r/*`, `https://oauth-redirect.googleusercontent.com/a/*`, sandbox/test variants, and `https://vertexaisearch.cloud.google.com/oauth-redirect`) are allowlisted alongside `MCP_REDIRECT_URI`.
+- Both `client_secret_post` and HTTP Basic (`client_secret_basic`) authentication are supported on `/token` and `/revoke`.
+
+To connect your deployed Cloud Run MCP server in the Gemini web app:
+
+1. Deploy the updated Cloud Run service (`bash scripts/gcp-mcp-deploy.sh`).
+2. Open [Gemini Apps Developer Mode](https://gemini.google.com/devmode) in your browser (or go to [gemini.google.com](https://gemini.google.com) → **Settings** → **Gemini Apps Developer Mode**).
+3. In the **Choose an app** dialog, click **+ Create new**.
+4. In the **Connect to an MCP server** dialog, enter:
+   - **MCP Server URL**: `https://personal-finance-7d6i25rfda-nw.a.run.app/mcp`
+5. Click **Additional settings → Show more** (or select **Manual Client Registration** under the **Authentication** tab) and enter:
+   - **OAuth Client ID**: `personal-finance-chatgpt`
+   - **OAuth Client Secret**: Current value of `personal-finance-mcp-client-secret` in GCP Secret Manager
+6. Click **Next**, review the security confirmation dialog, check **I understand and accept the security and privacy risks of connecting this custom app**, and click **Connect**.
+7. Complete the Google OAuth login and click **Allow connection** on the `Connect Gemini to Personal Finance` consent screen.
+8. In the **Save your custom app** dialog, enter the display name `Personal Finance`, verify that all 11 tools appear in **Available actions**, and click **Connect**.
+9. In any Gemini chat on the web or mobile app, invoke your ledger with `@Personal Finance` or natural language prompts.
 
 Example prompts:
 

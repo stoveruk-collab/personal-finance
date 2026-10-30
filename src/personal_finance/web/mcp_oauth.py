@@ -1,28 +1,81 @@
 """OAuth bridge: existing Google login + SDK PKCE endpoints + DB-backed grants.
 
-Google credentials stay on the server. ChatGPT receives opaque finance-only
-tokens; only SHA-256 digests are stored in the database. Static client
-registration avoids accepting arbitrary redirect URIs or client metadata.
+Google credentials stay on the server. Connected MCP clients (ChatGPT and Gemini)
+receive opaque finance-only tokens; only SHA-256 digests are stored in the database.
+Static client registration avoids accepting arbitrary redirect URIs or client metadata.
 """
+import base64
+import binascii
 import hashlib
 import json
 import secrets
 import time
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 import anyio
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from itsdangerous import BadData, URLSafeTimedSerializer
 from mcp.server.auth.provider import AccessToken, AuthorizationCode, AuthorizationParams, AuthorizeError, RefreshToken, TokenError, construct_redirect_uri
-from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from mcp.shared.auth import InvalidRedirectUriError, OAuthClientInformationFull, OAuthToken
 from pydantic import AnyUrl
 from sqlalchemy import delete, select
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
 from .models import MCPOAuthRecord, User
+
+GEMINI_REDIRECT_PATTERNS = (
+    "https://vertexaisearch.cloud.google.com/oauth-redirect",
+    "https://oauth-redirect.googleusercontent.com/r/*",
+    "https://oauth-redirect-sandbox.googleusercontent.com/r/*",
+    "https://oauth-redirect-test.googleusercontent.com/r/*",
+    "https://oauth-redirect.googleusercontent.com/a/*",
+    "https://oauth-redirect-sandbox.googleusercontent.com/a/*",
+    "https://oauth-redirect-test.googleusercontent.com/a/*",
+)
+
+
+def _is_valid_https_redirect(uri: str, allow_wildcard: bool = False) -> bool:
+    check = uri[:-1] if (allow_wildcard and uri.endswith("/*")) else uri
+    parsed = urlsplit(check)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username
+            or parsed.password or parsed.fragment or parsed.query):
+        return False
+    if ".." in parsed.path.split("/"):
+        return False
+    if allow_wildcard and uri.endswith("/*") and len(parsed.path.strip("/")) == 0:
+        return False
+    return True
+
+
+def _matches_redirect_patterns(uri: str, patterns: tuple[str, ...]) -> bool:
+    if not _is_valid_https_redirect(uri, allow_wildcard=False):
+        return False
+    for pattern in patterns:
+        if pattern.endswith("/*"):
+            prefix = pattern[:-1]
+            if uri.startswith(prefix) and len(uri) > len(prefix) and "/" not in uri[len(prefix):]:
+                return True
+        elif uri == pattern:
+            return True
+    return False
+
+
+def is_gemini_redirect(uri: str) -> bool:
+    return _matches_redirect_patterns(uri, GEMINI_REDIRECT_PATTERNS)
+
+
+class MultiRedirectOAuthClient(OAuthClientInformationFull):
+    redirect_patterns: tuple[str, ...] = ()
+
+    def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
+        if redirect_uri is not None:
+            if _matches_redirect_patterns(str(redirect_uri), self.redirect_patterns):
+                return redirect_uri
+            raise InvalidRedirectUriError(f"Redirect URI '{redirect_uri}' not registered for client")
+        return super().validate_redirect_uri(redirect_uri)
 
 
 @dataclass(frozen=True)
@@ -37,6 +90,23 @@ class MCPSettings:
     def issuer(self):
         return self.public_url.removesuffix("/mcp") + "/"
 
+    @property
+    def redirect_patterns(self) -> tuple[str, ...]:
+        configured = tuple(item.strip() for item in self.redirect_uri.split(",") if item.strip())
+        combined = list(configured)
+        for pattern in GEMINI_REDIRECT_PATTERNS:
+            if pattern not in combined:
+                combined.append(pattern)
+        return tuple(combined)
+
+    @property
+    def exact_redirect_uris(self) -> list[AnyUrl]:
+        exact = [p for p in self.redirect_patterns if not p.endswith("/*")]
+        return [AnyUrl(u) for u in exact]
+
+    def allows_redirect_uri(self, uri: str) -> bool:
+        return _matches_redirect_patterns(uri, self.redirect_patterns)
+
     @classmethod
     def from_env(cls, web_settings):
         import os
@@ -45,10 +115,11 @@ class MCPSettings:
             "client_secret": "MCP_CLIENT_SECRET", "redirect_uri": "MCP_REDIRECT_URI"}.items()}
         if not all(values.values()):
             raise ValueError("MCP_ENABLED requires MCP_PUBLIC_URL, MCP_CLIENT_ID, MCP_CLIENT_SECRET, and MCP_REDIRECT_URI.")
-        for name in ("public_url", "redirect_uri"):
-            parsed = urlsplit(values[name])
-            if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.fragment or parsed.query:
-                raise ValueError(f"{name} must be an HTTPS URL without credentials, query, or fragment.")
+        if not _is_valid_https_redirect(values["public_url"], allow_wildcard=False):
+            raise ValueError("public_url must be an HTTPS URL without credentials, query, or fragment.")
+        redirect_items = [item.strip() for item in values["redirect_uri"].split(",") if item.strip()]
+        if not redirect_items or not all(_is_valid_https_redirect(item, allow_wildcard=True) for item in redirect_items):
+            raise ValueError("redirect_uri must contain HTTPS URLs without credentials, query, or fragment.")
         if urlsplit(values["public_url"]).path != "/mcp":
             raise ValueError("MCP_PUBLIC_URL must end in /mcp, without a trailing slash.")
         if len(values["client_secret"]) < 32:
@@ -74,14 +145,16 @@ class GoogleOAuthBridge:
     async def get_client(self, client_id):
         if client_id != self.config.client_id:
             return None
-        return OAuthClientInformationFull(client_id=client_id, client_secret=self.config.client_secret,
-            client_secret_expires_at=0, client_name="Personal Finance ChatGPT",
-            redirect_uris=[AnyUrl(self.config.redirect_uri)], token_endpoint_auth_method="client_secret_post",
+        return MultiRedirectOAuthClient(client_id=client_id, client_secret=self.config.client_secret,
+            client_secret_expires_at=0, client_name="Personal Finance MCP",
+            redirect_uris=self.config.exact_redirect_uris or [AnyUrl("https://chatgpt.com/connector_platform_oauth_redirect")],
+            redirect_patterns=self.config.redirect_patterns,
+            token_endpoint_auth_method="client_secret_post",
             grant_types=["authorization_code", "refresh_token"], response_types=["code"],
             scope="finance:read finance:write")
 
     async def register_client(self, client_info):
-        raise NotImplementedError("Only the configured ChatGPT client is permitted.")
+        raise NotImplementedError("Only the configured MCP client is permitted.")
 
     def _store(self, db, kind, raw, payload, expiry, grant_id=""):
         db.add(MCPOAuthRecord(key=digest(raw), kind=kind, payload=json.dumps(payload),
@@ -100,10 +173,14 @@ class GoogleOAuthBridge:
         return user is not None and user.email.lower() in self.config.allowed_emails
 
     async def authorize(self, client, params):
-        if params.resource != self.config.public_url:
+        if params.resource is None:
+            params = params.model_copy(update={"resource": self.config.public_url})
+        elif params.resource != self.config.public_url:
             raise AuthorizeError("invalid_request", "resource must identify this finance MCP endpoint.")
-        if "finance:read" not in (params.scopes or []):
+        scopes = params.scopes if params.scopes is not None else ["finance:read", "finance:write"]
+        if "finance:read" not in scopes:
             raise AuthorizeError("invalid_scope", "finance:read is required.")
+        params = params.model_copy(update={"scopes": scopes})
         def save():
             pending = secrets.token_urlsafe(32)
             payload = params.model_dump(mode="json") | {"client_id": client.client_id}
@@ -120,8 +197,15 @@ class GoogleOAuthBridge:
 
     def consent(self, raw, subject, approved):
         with self.sessions.begin() as db:
+            if not self._owner(db, subject):
+                raise ValueError("This connection request has expired or is not permitted.")
             row = self._read(db, "pending", raw)
-            if row is None or not self._owner(db, subject):
+            if row is None:
+                prior = self._read(db, "consented", f"consented:{raw}")
+                if prior is not None:
+                    saved = json.loads(prior.payload)
+                    if saved.get("subject") == subject and saved.get("approved") == bool(approved):
+                        return saved["location"]
                 raise ValueError("This connection request has expired or is not permitted.")
             data = json.loads(row.payload)
             consumed = db.execute(delete(MCPOAuthRecord).where(MCPOAuthRecord.key == row.key))
@@ -135,7 +219,11 @@ class GoogleOAuthBridge:
                 args["code"] = code
             else:
                 args["error"] = "access_denied"
-            return construct_redirect_uri(data["redirect_uri"], **args)
+            location = construct_redirect_uri(data["redirect_uri"], **args)
+            self._store(db, "consented", f"consented:{raw}",
+                        {"subject": subject, "approved": bool(approved), "location": location},
+                        int(time.time()) + 60)
+            return location
 
     async def load_authorization_code(self, client, authorization_code):
         def load():
@@ -234,13 +322,27 @@ def connection_router(provider, get_current_user, session_factory, templates):
         # Bind the form to this pending request and owner, without a mutable
         # cookie value that another tab or delayed response can overwrite.
         csrf = consent_signer.dumps({"request_id": request_id, "subject": subject})
+        pending_redirect = str(pending["redirect_uri"])
+        client_label = "Gemini" if is_gemini_redirect(pending_redirect) else "ChatGPT"
+        form_targets = [
+            "'self'",
+            pending_redirect,
+            "https://gemini.google.com",
+            "https://*.google.com",
+            "https://*.googleusercontent.com",
+            "https://chatgpt.com",
+        ]
+        for exact in provider.config.exact_redirect_uris:
+            if str(exact) not in form_targets:
+                form_targets.append(str(exact))
         response = templates.TemplateResponse(request=request, name="mcp_connect.html",
             context={"request": request, "request_id": request_id, "csrf": csrf,
-                     "can_write": "finance:write" in pending["scopes"]})
+                     "can_write": "finance:write" in pending["scopes"],
+                     "client_label": client_label})
         response.headers.update({"Cache-Control": "no-store", "Referrer-Policy": "same-origin",
                                  "Content-Security-Policy": (
-                                     "default-src 'none'; form-action 'self' "
-                                     f"{provider.config.redirect_uri}; frame-ancestors 'none'")})
+                                     f"default-src 'none'; form-action {' '.join(form_targets)}; "
+                                     "frame-ancestors 'none'")})
         return response
 
     @router.post("/mcp/connect")
@@ -276,8 +378,8 @@ class OAuthCompatibilityMiddleware(BaseHTTPMiddleware):
         self.config = config
 
     async def dispatch(self, request, call_next):
-        if request.url.path == "/token" and request.method == "POST":
-            # Cache the body so the SDK can read it again after resource validation.
+        if request.url.path in ("/token", "/revoke") and request.method == "POST":
+            # Cache the body so the SDK can read it again after resource and Basic-auth handling.
             # The SDK separately enforces its normal request-size limit.
             body = bytearray()
             async for chunk in request.stream():
@@ -286,13 +388,32 @@ class OAuthCompatibilityMiddleware(BaseHTTPMiddleware):
                     return JSONResponse({"error": "invalid_request"}, status_code=413)
             request._body = bytes(body)
             form = await request.form()
-            if form.get("resource") not in (None, self.config.public_url):
+            if request.url.path == "/token" and form.get("resource") not in (None, "", self.config.public_url):
                 return JSONResponse({"error": "invalid_target"}, status_code=400,
                                     headers={"Cache-Control": "no-store"})
+            auth_header = request.headers.get("Authorization", "")
+            if auth_header.startswith("Basic "):
+                try:
+                    decoded = base64.b64decode(auth_header[6:]).decode("utf-8")
+                    if ":" not in decoded:
+                        raise ValueError("Invalid Basic auth")
+                    raw_id, raw_secret = decoded.split(":", 1)
+                    basic_id, basic_secret = unquote(raw_id), unquote(raw_secret)
+                except (ValueError, UnicodeDecodeError, binascii.Error):
+                    return JSONResponse({"error": "unauthorized_client"}, status_code=401,
+                                        headers={"Cache-Control": "no-store"})
+                if form.get("client_id") not in (None, basic_id) or form.get("client_secret") not in (None, basic_secret):
+                    return JSONResponse({"error": "unauthorized_client"}, status_code=401,
+                                        headers={"Cache-Control": "no-store"})
+                pairs = [(k, v) for k, v in parse_qsl(request._body.decode("utf-8", "ignore"), keep_blank_values=True)
+                         if k not in ("client_id", "client_secret")]
+                pairs.extend([("client_id", basic_id), ("client_secret", basic_secret)])
+                request._body = urlencode(pairs).encode("utf-8")
+                request.__dict__.pop("_form", None)
         response = await call_next(request)
         if request.url.path == "/authorize" and "location" in response.headers:
             location = response.headers["location"]
-            if location.split("?", 1)[0] == self.config.redirect_uri:
+            if self.config.allows_redirect_uri(location.split("?", 1)[0]):
                 response.headers["location"] = construct_redirect_uri(location, iss=self.config.issuer)
         return response
 

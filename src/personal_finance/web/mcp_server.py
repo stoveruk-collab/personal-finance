@@ -1,4 +1,5 @@
 """Optional, authenticated Streamable HTTP MCP integration (Python 3.10+)."""
+import json
 import logging
 from datetime import date
 from typing import Annotated, Literal
@@ -53,7 +54,7 @@ def build_mcp(config: MCPSettings, session_factory, provider):
             if write:
                 args = (token.subject, *args)
             result = await anyio.to_thread.run_sync(method, *args)
-            return CallToolResult(content=[TextContent(type="text", text="Operation completed.")], structuredContent=result)
+            return CallToolResult(content=[TextContent(type="text", text=json.dumps(result))], structuredContent=result)
         except ValueError as exc:
             return CallToolResult(isError=True, content=[TextContent(type="text", text=str(exc))])
         except Exception:

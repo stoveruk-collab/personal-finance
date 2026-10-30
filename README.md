@@ -81,11 +81,11 @@ Main components:
 
 The app uses Google OAuth for sign-in and supports a single allowed email address configured through environment variables.
 
-## ChatGPT MCP Integration
+## ChatGPT & Gemini MCP Integration
 
-An optional authenticated `/mcp` endpoint lets ChatGPT read the ledger and report
-summaries, query assets and net worth, change transaction categories, and
-create/update monthly budgets and assets.
+An optional authenticated `/mcp` endpoint lets ChatGPT and the Google Gemini web app
+read the ledger and report summaries, query assets and net worth, change transaction
+categories, and create/update monthly budgets and assets.
 It runs in the same Cloud Run service and uses the existing Google login, with
 finance-specific OAuth tokens stored as hashes in Cloud SQL. It is disabled by default.
 

@@ -1,14 +1,14 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Connect ChatGPT to Personal Finance</title></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Connect {{ client_label | default('ChatGPT') }} to Personal Finance</title></head>
 <body>
   <main>
-    <h1>Connect ChatGPT to Personal Finance</h1>
-    <p>Allow your Personal Finance ChatGPT connection to read accounts, transactions, categories, budgets, assets, net worth, and report summaries.</p>
+    <h1>Connect {{ client_label | default('ChatGPT') }} to Personal Finance</h1>
+    <p>Allow your Personal Finance {{ client_label | default('ChatGPT') }} connection to read accounts, transactions, categories, budgets, assets, net worth, and report summaries.</p>
     {% if can_write %}
     <p>This connection can also change transaction categories and monthly budgets, and create or update assets. Budget changes affect all open reports.</p>
     {% endif %}
-    <p>Continue only if you started this connection in ChatGPT. Your Google password and Google tokens are never sent to ChatGPT.</p>
+    <p>Continue only if you started this connection in {{ client_label | default('ChatGPT') }}. Your Google password and Google tokens are never sent to {{ client_label | default('ChatGPT') }}.</p>
     <form method="post" action="/mcp/connect">
       <input type="hidden" name="request_id" value="{{ request_id }}">
       <input type="hidden" name="csrf" value="{{ csrf }}">

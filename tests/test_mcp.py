@@ -166,6 +166,7 @@ def test_http_protocol_auth_scopes_and_tool_calls(ledger, signing):
         assert next(t for t in tools if t["name"] == "set_budget")["annotations"]["readOnlyHint"] is False
         report = rpc("tools/call", {"name": "get_report_summary", "arguments": {"year": 2026, "month": 4}}, issue())
         assert report.json()["result"]["structuredContent"]["report"]["total_expenses"] == "25.00"
+        assert json.loads(report.json()["result"]["content"][0]["text"])["report"]["total_expenses"] == "25.00"
         write = {"name": "set_budget", "arguments": {"request_id": "http-request-1", "category_id": 1,
                  "monthly_budget": "450.00", "expected_monthly_budget": "100.00"}}
         blocked = rpc("tools/call", write, issue(scope="finance:read")).json()["result"]
@@ -424,3 +425,75 @@ def test_oauth_pkce_consent_refresh_and_revocation(ledger):
                                              "token": refreshed["refresh_token"]})
         assert revoke.status_code == 200
         assert anyio.run(provider.load_access_token, refreshed["access_token"]) is None
+
+
+def test_gemini_oauth_flow_basic_auth_and_wildcards(ledger):
+    provider = GoogleOAuthBridge(CONFIG, ledger.sessions)
+    server = build_mcp(CONFIG, ledger.sessions, provider)
+    child = build_http_app(server, CONFIG)
+    from contextlib import asynccontextmanager
+    @asynccontextmanager
+    async def lifespan(app):
+        async with server.session_manager.run():
+            yield
+    app = FastAPI(lifespan=lifespan)
+    app.add_middleware(SessionMiddleware, secret_key="test-session-secret")
+    @app.get("/test-login")
+    def login(request: Request):
+        request.session["user_id"] = 1
+        return {"ok": True}
+    templates = Jinja2Templates(directory=str(Path(__file__).parents[1] / "src/personal_finance/web/templates"))
+    app.include_router(connection_router(provider, lambda request, db: db.get(User, request.session.get("user_id", -1)),
+                                         ledger.sessions, templates))
+    app.mount("/", child)
+    verifier = "b" * 64
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    gemini_redirect = "https://oauth-redirect.googleusercontent.com/r/gemini-project-123"
+    params = {"client_id": CONFIG.client_id, "redirect_uri": gemini_redirect, "response_type": "code",
+              "code_challenge": challenge, "code_challenge_method": "S256", "state": "gemini-state"}
+    with TestClient(app, base_url="https://finance.example.com") as client:
+        for bad_redirect in [
+            "https://oauth-redirect.googleusercontent.com/r/",
+            "https://oauth-redirect.googleusercontent.com/r/nested/path",
+            "https://oauth-redirect.googleusercontent.com/r/..",
+            "https://evil.googleusercontent.com/r/gemini-project-123",
+        ]:
+            res = client.get("/authorize", params=params | {"redirect_uri": bad_redirect}, follow_redirects=False)
+            assert res.status_code == 400
+        authorization = client.get("/authorize", params=params, follow_redirects=False)
+        assert authorization.status_code in (302, 303, 307)
+        consent_url = authorization.headers["location"]
+        pending_id = parse_qs(urlsplit(consent_url).query)["request_id"][0]
+        client.get("/test-login")
+        page = client.get(consent_url)
+        assert "Connect Gemini to Personal Finance" in page.text
+        assert gemini_redirect in page.headers["content-security-policy"]
+        assert "https://gemini.google.com" in page.headers["content-security-policy"]
+        import re
+        csrf = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
+        approved = client.post("/mcp/connect", data={"request_id": pending_id, "csrf": csrf, "decision": "allow"},
+                               follow_redirects=False)
+        assert approved.status_code == 303
+        replay = client.post("/mcp/connect", data={"request_id": pending_id, "csrf": csrf, "decision": "allow"},
+                             follow_redirects=False)
+        assert replay.status_code == 303
+        assert replay.headers["location"] == approved.headers["location"]
+        callback = parse_qs(urlsplit(approved.headers["location"]).query)
+        assert callback["state"] == ["gemini-state"]
+        assert callback["iss"] == [CONFIG.issuer]
+        code = callback["code"][0]
+        basic_creds = base64.b64encode(f"{CONFIG.client_id}:{CONFIG.client_secret}".encode()).decode()
+        bad_basic = base64.b64encode(f"{CONFIG.client_id}:wrong-secret".encode()).decode()
+        token_form = {"grant_type": "authorization_code", "code": code,
+                      "redirect_uri": gemini_redirect, "code_verifier": verifier}
+        assert client.post("/token", data=token_form, headers={"Authorization": f"Basic {bad_basic}"}).status_code == 401
+        assert client.post("/token", data=token_form | {"client_id": "other"},
+                           headers={"Authorization": f"Basic {basic_creds}"}).status_code == 401
+        tokens_resp = client.post("/token", data=token_form, headers={"Authorization": f"Basic {basic_creds}"})
+        assert tokens_resp.status_code == 200, tokens_resp.text
+        tokens = tokens_resp.json()
+        assert "finance:write" in tokens["scope"]
+        revoke = client.post("/revoke", data={"token": tokens["refresh_token"]},
+                             headers={"Authorization": f"Basic {basic_creds}"})
+        assert revoke.status_code == 200
+        assert anyio.run(provider.load_access_token, tokens["access_token"]) is None
