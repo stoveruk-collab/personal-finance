@@ -4,15 +4,22 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ title or "Personal Finance Ledger" }}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
   <div class="shell">
     <aside class="sidebar">
-      <div>
-        <h1>Personal Finance</h1>
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">£</span>
+        <div>
+          <h1>Personal Finance</h1>
+          <span class="brand-sub">Ledger &amp; Budgets</span>
+        </div>
       </div>
-      <nav>
+      <nav aria-label="Primary">
         <a href="/">Dashboard</a>
         <a href="/reports">Reports</a>
         <a href="/assets">Assets</a>
@@ -26,7 +33,7 @@
       </nav>
       <div class="sidebar-foot">
         {% if user %}
-          <div>{{ user.name }}</div>
+          <div class="user-pill">{{ user.name }}</div>
           <a href="/logout">Sign out</a>
         {% else %}
           <a href="/login">Sign in with Google</a>
@@ -37,5 +44,21 @@
       {% block content %}{% endblock %}
     </main>
   </div>
+  <script>
+    (() => {
+      const path = window.location.pathname;
+      const links = Array.from(document.querySelectorAll(".sidebar nav a"));
+      let best = null;
+      for (const link of links) {
+        const href = link.getAttribute("href");
+        if (href === "/" ? path === "/" : path === href || path.startsWith(href + "/")) {
+          if (!best || href.length > best.getAttribute("href").length) {
+            best = link;
+          }
+        }
+      }
+      if (best) best.setAttribute("aria-current", "page");
+    })();
+  </script>
 </body>
 </html>
